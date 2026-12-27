@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="referrer" content="no-referrer">
+<!-- Only the script below may run, and the message drop is the only server it may contact. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-rxrvXNrgu463ad0xlnSSa4hclQxLS8no0So4vNSVBnk='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
+<meta name="drop" content="https://hello-drop.quiet-maple-555.workers.dev">
+<title>Camera test</title>
+<h1>Camera test</h1>
+<p><button id="go">Start camera</button> <button id="end" disabled>Stop</button></p>
+<p id="out">Sends live picture and sound to your laptop for about 30 seconds. Nothing is saved.</p>
+<video id="me" width="300" muted playsinline autoplay></video>
+<script>
+const say = text => { document.getElementById("out").textContent = text; };
+const bytes = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const text = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+
+// The link ends in #room.secret.fingerprint. Browsers don't send that part to the website.
+const [room, secret, fingerprint] = location.hash.slice(1).split(".");
+history.replaceState(null, "", location.pathname); // take it out of the address bar
+
+// Scramble a message with the link's secret, so the message drop can't read or change it.
+const key = () => crypto.subtle.importKey("raw", bytes(secret), "AES-GCM", false, ["encrypt", "decrypt"]);
+const lock = async (kind, msg) => {
+  const iv = crypto.getRandomValues(new Uint8Array(12)), enc = new TextEncoder();
+  const opts = { name: "AES-GCM", iv, additionalData: enc.encode(kind) };
+  return { iv: text(iv), data: text(await crypto.subtle.encrypt(opts, await key(), enc.encode(msg))) };
+};
+const unlock = async (kind, box) => {
+  const opts = { name: "AES-GCM", iv: bytes(box.iv), additionalData: new TextEncoder().encode(kind) };
+  return new TextDecoder().decode(await crypto.subtle.decrypt(opts, await key(), bytes(box.data)));
+};
+
+// Camera details are long, and the drop takes only short notes, so shrink them first.
+const through = async (stream, data) => new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(stream)).arrayBuffer());
+const shrink = async msg => text(await through(new CompressionStream("deflate"), msg));
+const grow = async msg => new TextDecoder().decode(await through(new DecompressionStream("deflate"), bytes(msg)));
+
+// True only if every key fingerprint in the answer is the one in the link.
+const isMyLaptop = sdp => {
+  const found = [...sdp.matchAll(/^a=fingerprint:(\S+) (\S+)/gm)];
+  return found.length > 0 && found.every(([, type, value]) =>
+    type.toLowerCase() === "sha-256" && value.replace(/:/g, "").toLowerCase() === fingerprint);
+};
+
+// Message drop: holds one scrambled note from the phone and one from the laptop. Tries three times.
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const drop = document.querySelector("meta[name=drop]").content;
+const ask = async (method, note, body) => {
+  for (let tries = 1; ; tries++) {
+    try { return await fetch(`${drop}/${room}/${note}`, { method, body, credentials: "omit" }); }
+    catch { if (tries === 3) throw new Error("Couldn't reach the message drop."); await wait(1000); }
+  }
+};
+
+async function start() {
+  let step, over = false, camera, call, timer;
+  const now = (n, what) => { if (!over) { step = `step ${n} of 5, ${what}`; say(`Step ${n} of 5: ${what}...`); } };
+  const cameraOff = () => camera?.getTracks().forEach(track => track.stop());
+  const stop = msg => {
+    if (over) return;
+    over = true; clearTimeout(timer); cameraOff(); call?.close();
+    document.getElementById("end").disabled = true;
+    say(`${msg} Camera and mic are off.`);
+  };
+  const limit = (seconds, msg) => { clearTimeout(timer); timer = setTimeout(() => stop(msg()), seconds * 1000); };
+  document.getElementById("end").disabled = false;
+  document.getElementById("end").onclick = () => stop("Stopped.");
+
+  try {
+    now(1, "opening the camera and mic");
+    camera = await navigator.mediaDevices.getUserMedia({ audio: true,
+      video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    if (over) return cameraOff(); // Stop was tapped while the phone was asking
+    document.getElementById("me").srcObject = camera;
+    limit(60, () => `Gave up after 60 seconds at ${step}.`);
+
+    now(2, "preparing the connection");
+    // Address lookup: tells the phone its own internet address.
+    call = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] });
+    for (const track of camera.getTracks()) {
+      track.onended = () => stop("The phone took the camera or mic away.");
+      const sender = call.addTransceiver(track, { direction: "sendonly", streams: [camera],
+        sendEncodings: track.kind === "video" ? [{ maxBitrate: 4000000 }] : [{}] });
+      if (track.kind !== "video") continue;
+      const codecs = RTCRtpReceiver.getCapabilities("video").codecs, h264 = c => c.mimeType === "video/H264"; // what the TV needs
+      sender.setCodecPreferences([...codecs.filter(h264), ...codecs.filter(c => !h264(c))]);
+    }
+    const line = call.createDataChannel("camera");
+    line.onmessage = ({ data }) => stop(String(data).slice(0, 200)); // the laptop's short summary
+    call.onconnectionstatechange = () => {
+      if (call.connectionState === "connected") {
+        now(5, "live, sending to your laptop");
+        limit(50, () => "Stopped by itself: the laptop didn't finish in time.");
+      }
+      if (call.connectionState === "failed") stop(step.startsWith("step 5") ? "The connection was lost." : "The laptop answered, but the networks blocked the direct connection.");
+    };
+    await call.setLocalDescription(await call.createOffer());
+    await new Promise(done => { // up to 5 seconds for its address
+      setTimeout(done, 5000);
+      call.onicecandidate = e => { if (!e.candidate) done(); };
+    });
+    if (over) return;
+
+    now(3, "leaving a note for the laptop");
+    const left = await ask("POST", "offer", JSON.stringify(await lock("offer", await shrink(call.localDescription.sdp))));
+    if (left.status === 404) return stop("The laptop isn't listening, or this link was already used.");
+    if (left.status !== 204) return stop(`The message drop refused the note (${left.status}).`);
+
+    now(4, "waiting for the laptop's answer");
+    let reply;
+    while (!over && (reply = await ask("GET", "answer")).status === 204) await wait(1000);
+    if (over) return;
+    if (reply.status !== 200) return stop(`The laptop stopped before answering (${reply.status}).`);
+    let sdp;
+    try { sdp = await grow(await unlock("answer", JSON.parse(await reply.text()))); } catch { return stop("The answer failed its check."); }
+    if (!isMyLaptop(sdp)) return stop("That isn't your laptop.");
+    if (over) return;
+    await call.setRemoteDescription({ type: "answer", sdp });
+  } catch (e) {
+    stop(e.name === "NotAllowedError" ? "The camera or mic wasn't allowed." : `Stopped at ${step}. ${e.message}`);
+  }
+}
+
+document.getElementById("go").onclick = event => {
+  event.target.disabled = true;
+  if (!fingerprint) return say("Open this page from your link.");
+  start();
+};
+</script>
