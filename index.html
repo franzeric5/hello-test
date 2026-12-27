@@ -3,8 +3,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <meta name="referrer" content="no-referrer">
-<!-- Only the script below may run, and the message drop is the only server it may open. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-5eC1RTC5YNzWgWEpjb9YEBVVWiyQ4JRNA9ft1cPxwFM='; connect-src wss://0.peerjs.com">
+<!-- Only the script below may run, and the message drop is the only server it may contact. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-eBSHUmJGCbWwy8gC9dh/PX/i1JpW1PUuvtyBa6aelYY='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
+<meta name="drop" content="https://hello-drop.quiet-maple-555.workers.dev">
 <title>Hello test</title>
 <h1>Hello test</h1>
 <p><button id="go">Say hello</button></p>
@@ -14,8 +15,8 @@ const say = text => { document.getElementById("out").textContent = text; };
 const bytes = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
 const text = b => btoa(String.fromCharCode(...new Uint8Array(b)));
 
-// The link ends in #laptopId.secret.fingerprint. Browsers don't send that part to the website.
-const [laptopId, secret, fingerprint] = location.hash.slice(1).split(".");
+// The link ends in #room.secret.fingerprint. Browsers don't send that part to the website.
+const [room, secret, fingerprint] = location.hash.slice(1).split(".");
 history.replaceState(null, "", location.pathname); // take it out of the address bar
 
 // Scramble a message with the link's secret, so the message drop can't read or change it.
@@ -37,13 +38,24 @@ const isMyLaptop = sdp => {
     type.toLowerCase() === "sha-256" && value.replace(/:/g, "").toLowerCase() === fingerprint);
 };
 
+// Message drop: holds one scrambled note from the phone and one from the laptop. Tries three times.
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const drop = document.querySelector("meta[name=drop]").content;
+const ask = async (method, note, body) => {
+  for (let tries = 1; ; tries++) {
+    try { return await fetch(`${drop}/${room}/${note}`, { method, body, credentials: "omit" }); }
+    catch { if (tries === 3) throw new Error("Couldn't reach the message drop."); await wait(1000); }
+  }
+};
+
 async function hello() {
   // Address lookup: tells the phone its own internet address.
   const call = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] });
   const line = call.createDataChannel("hello");
-  let drop, sentAt;
-  const stop = msg => { clearTimeout(timer); say(msg); drop?.close(); call.close(); };
-  const timer = setTimeout(() => stop("No direct connection within 60 seconds."), 60000);
+  let step, over = false, sentAt;
+  const now = (n, what) => { if (!over) { step = `step ${n} of 4, ${what}`; say(`Step ${n} of 4: ${what}...`); } };
+  const stop = msg => { if (over) return; over = true; clearTimeout(timer); say(msg); call.close(); };
+  const timer = setTimeout(() => stop(`Gave up after 60 seconds at ${step}.`), 60000);
 
   line.onopen = () => { sentAt = performance.now(); line.send("hello from the phone"); };
   line.onmessage = async () => {
@@ -52,40 +64,40 @@ async function hello() {
     const cipher = stats.find(s => s.type === "transport")?.dtlsCipher || "not reported by this browser";
     stop(`Connected directly. Round trip ${ms} ms. Encryption: ${cipher}.`);
   };
-
-  // Prepare this phone's connection details, waiting up to 5 seconds for its address.
-  await call.setLocalDescription(await call.createOffer());
-  await new Promise(done => {
-    setTimeout(done, 5000);
-    call.onicecandidate = e => { if (!e.candidate) done(); };
-  });
-
-  // Message drop: passes the scrambled details to the laptop and brings its answer back.
-  const id = crypto.randomUUID(), token = crypto.randomUUID();
-  drop = new WebSocket(`wss://0.peerjs.com/peerjs?key=peerjs&id=${id}&token=${token}&version=1.5.4`);
-  drop.onerror = () => stop("Couldn't reach the message drop.");
-  drop.onmessage = async event => {
-    try {
-      const msg = JSON.parse(event.data);
-      if (msg.type === "OPEN") {
-        const payload = await lock("offer", call.localDescription.sdp);
-        drop.send(JSON.stringify({ type: "OFFER", dst: laptopId, payload }));
-      }
-      if (msg.type === "EXPIRE") stop("The laptop isn't listening.");
-      if (msg.type === "ANSWER") {
-        const sdp = await unlock("answer", msg.payload);
-        if (!isMyLaptop(sdp)) return stop("Stopped: that isn't your laptop.");
-        await call.setRemoteDescription({ type: "answer", sdp });
-        say("Found the laptop. Connecting...");
-      }
-    } catch { stop("Stopped: a message failed its check."); }
+  call.onconnectionstatechange = () => {
+    if (call.connectionState === "failed") stop("The laptop answered, but the networks blocked the direct connection.");
   };
+
+  try {
+    now(1, "preparing this phone");
+    await call.setLocalDescription(await call.createOffer());
+    await new Promise(done => { // up to 5 seconds for its address
+      setTimeout(done, 5000);
+      call.onicecandidate = e => { if (!e.candidate) done(); };
+    });
+
+    now(2, "leaving a note for the laptop");
+    const left = await ask("POST", "offer", JSON.stringify(await lock("offer", call.localDescription.sdp)));
+    if (left.status === 404) return stop("The laptop isn't listening, or this link was already used.");
+    if (left.status !== 204) return stop(`The message drop refused the note (${left.status}).`);
+
+    now(3, "waiting for the laptop's answer");
+    let reply;
+    while (!over && (reply = await ask("GET", "answer")).status === 204) await wait(1000);
+    if (over) return;
+    if (reply.status !== 200) return stop(`The laptop stopped before answering (${reply.status}).`);
+    let sdp;
+    try { sdp = await unlock("answer", JSON.parse(await reply.text())); } catch { return stop("Stopped: the answer failed its check."); }
+    if (!isMyLaptop(sdp)) return stop("Stopped: that isn't your laptop.");
+
+    now(4, "connecting directly");
+    await call.setRemoteDescription({ type: "answer", sdp });
+  } catch (e) { stop(`Stopped at ${step}. ${e.message}`); }
 }
 
 document.getElementById("go").onclick = event => {
   event.target.disabled = true;
   if (!fingerprint) return say("Open this page from your link.");
-  say("Looking for the laptop...");
-  hello().catch(() => say("Something went wrong. Nothing was sent to the TV."));
+  hello();
 };
 </script>
