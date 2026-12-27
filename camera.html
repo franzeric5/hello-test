@@ -4,11 +4,11 @@
 <meta name="viewport" content="width=device-width">
 <meta name="referrer" content="no-referrer">
 <!-- Only the script below may run, and the message drop is the only server it may contact. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-OC0wvwT5/waZY4eu5Kw569J5lHWQvkCO9lhYwD2OltU='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-cf/0M5y5rW/IU5iKfWuG/PXrJoEGrrw3dLKLufr/zpA='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
 <meta name="drop" content="https://hello-drop.quiet-maple-555.workers.dev">
 <title>Phone to TV</title>
 <h1>Phone to TV</h1>
-<p><button id="go">Start camera</button> <button id="flip" disabled>Switch camera</button> <button id="end" disabled>Stop</button></p>
+<p><button id="go">Start camera</button> <button id="flip" disabled>Switch camera</button> <button id="mute">Mute mic</button> <button id="end" disabled>Stop</button></p>
 <p id="out">Sends live picture and sound to your laptop until it finishes or you tap Stop. Nothing is saved.</p>
 <video id="me" width="300" muted playsinline autoplay></video>
 <script>
@@ -64,6 +64,14 @@ const ask = async (method, note, body) => {
   }
 };
 
+// Mute works before and during a session, and stays as set. A muted mic sends silence.
+let muted = false, mics = [];
+const setMics = () => mics.forEach(track => { track.enabled = !muted; });
+document.getElementById("mute").onclick = () => {
+  muted = !muted; setMics();
+  document.getElementById("mute").textContent = muted ? "Mic is muted. Unmute" : "Mute mic";
+};
+
 async function start() {
   let step, over = false, camera, call, timer, awake, videoSender, facing = "user"; // "user" is the screen-facing camera
   const now = (n, what) => { if (!over) { step = `step ${n} of 5, ${what}`; say(`Step ${n} of 5: ${what}...`); } };
@@ -103,6 +111,7 @@ async function start() {
   try {
     now(1, "opening the camera and mic");
     camera = await navigator.mediaDevices.getUserMedia({ audio: true, video: picture(facing) });
+    mics = camera.getAudioTracks(); setMics();
     if (over) return cameraOff(); // Stop was tapped while the phone was asking
     document.getElementById("me").srcObject = camera;
     limit(60, () => `Gave up after 60 seconds at ${step}.`);
