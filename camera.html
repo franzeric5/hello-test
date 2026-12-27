@@ -4,12 +4,12 @@
 <meta name="viewport" content="width=device-width">
 <meta name="referrer" content="no-referrer">
 <!-- Only the script below may run, and the message drop is the only server it may contact. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-rxrvXNrgu463ad0xlnSSa4hclQxLS8no0So4vNSVBnk='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xQotxxvSpWrFuFSozliRbuR+h9kBBMovChjj3cYU59o='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
 <meta name="drop" content="https://hello-drop.quiet-maple-555.workers.dev">
 <title>Camera test</title>
 <h1>Camera test</h1>
-<p><button id="go">Start camera</button> <button id="end" disabled>Stop</button></p>
-<p id="out">Sends live picture and sound to your laptop for about 30 seconds. Nothing is saved.</p>
+<p><button id="go">Start camera</button> <button id="flip" disabled>Switch camera</button> <button id="end" disabled>Stop</button></p>
+<p id="out">Sends live picture and sound to your laptop until it finishes or you tap Stop. Nothing is saved.</p>
 <video id="me" width="300" muted playsinline autoplay></video>
 <script>
 const say = text => { document.getElementById("out").textContent = text; };
@@ -55,23 +55,43 @@ const ask = async (method, note, body) => {
 };
 
 async function start() {
-  let step, over = false, camera, call, timer;
+  let step, over = false, camera, call, timer, videoSender, facing = "user"; // "user" is the screen-facing camera
   const now = (n, what) => { if (!over) { step = `step ${n} of 5, ${what}`; say(`Step ${n} of 5: ${what}...`); } };
   const cameraOff = () => camera?.getTracks().forEach(track => track.stop());
   const stop = msg => {
     if (over) return;
     over = true; clearTimeout(timer); cameraOff(); call?.close();
-    document.getElementById("end").disabled = true;
+    document.getElementById("end").disabled = document.getElementById("flip").disabled = true;
     say(`${msg} Camera and mic are off.`);
   };
   const limit = (seconds, msg) => { clearTimeout(timer); timer = setTimeout(() => stop(msg()), seconds * 1000); };
+  const picture = which => ({ facingMode: which, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } });
+  const watch = track => { track.onended = () => stop("The phone took the camera or mic away."); };
+
+  // iPhones open one camera at a time, so turn this one off, open the other, and put it in the same connection.
+  document.getElementById("flip").onclick = async () => {
+    const button = document.getElementById("flip"), other = facing === "user" ? "environment" : "user";
+    button.disabled = true;
+    const [old] = camera.getVideoTracks();
+    old.onended = null; old.stop(); camera.removeTrack(old);
+    try {
+      const open = which => navigator.mediaDevices.getUserMedia({ video: picture(which) });
+      const fresh = await open(other).then(got => { facing = other; return got; }, () => open(facing)); // or back to this one
+      const [track] = fresh.getVideoTracks();
+      camera.addTrack(track);
+      if (over) return cameraOff(); // Stop was tapped meanwhile
+      watch(track);
+      await videoSender.replaceTrack(track);
+      document.getElementById("me").srcObject = camera;
+      button.disabled = over;
+    } catch { stop("The camera couldn't be switched."); }
+  };
   document.getElementById("end").disabled = false;
   document.getElementById("end").onclick = () => stop("Stopped.");
 
   try {
     now(1, "opening the camera and mic");
-    camera = await navigator.mediaDevices.getUserMedia({ audio: true,
-      video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    camera = await navigator.mediaDevices.getUserMedia({ audio: true, video: picture(facing) });
     if (over) return cameraOff(); // Stop was tapped while the phone was asking
     document.getElementById("me").srcObject = camera;
     limit(60, () => `Gave up after 60 seconds at ${step}.`);
@@ -80,15 +100,23 @@ async function start() {
     // Address lookup: tells the phone its own internet address.
     call = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }] });
     for (const track of camera.getTracks()) {
-      track.onended = () => stop("The phone took the camera or mic away.");
-      const sender = call.addTransceiver(track, { direction: "sendonly", streams: [camera],
+      watch(track);
+      const line = call.addTransceiver(track, { direction: "sendonly", streams: [camera],
         sendEncodings: track.kind === "video" ? [{ maxBitrate: 4000000 }] : [{}] });
       if (track.kind !== "video") continue;
       const codecs = RTCRtpReceiver.getCapabilities("video").codecs, h264 = c => c.mimeType === "video/H264"; // what the TV needs
-      sender.setCodecPreferences([...codecs.filter(h264), ...codecs.filter(c => !h264(c))]);
+      videoSender = line.sender;
+      line.setCodecPreferences([...codecs.filter(h264), ...codecs.filter(c => !h264(c))]);
     }
+    document.getElementById("flip").disabled = false;
+    navigator.wakeLock?.request("screen").catch(() => {}); // keep the screen on while live
     const line = call.createDataChannel("camera");
-    line.onmessage = ({ data }) => stop(String(data).slice(0, 200)); // the laptop's short summary
+    line.onmessage = ({ data }) => { // short notes from the laptop: how long to go on, what to show, when to end
+      const { seconds, say: words = "", end } = JSON.parse(data), short = String(words).slice(0, 200);
+      if (end) return stop(short);
+      if (seconds > 0) limit(Math.min(seconds, 600), () => "Time is up.");
+      if (short && !over) say(short);
+    };
     call.onconnectionstatechange = () => {
       if (call.connectionState === "connected") {
         now(5, "live, sending to your laptop");
