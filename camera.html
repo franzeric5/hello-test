@@ -4,10 +4,10 @@
 <meta name="viewport" content="width=device-width">
 <meta name="referrer" content="no-referrer">
 <!-- Only the script below may run, and the message drop is the only server it may contact. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xQotxxvSpWrFuFSozliRbuR+h9kBBMovChjj3cYU59o='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-OC0wvwT5/waZY4eu5Kw569J5lHWQvkCO9lhYwD2OltU='; connect-src https://hello-drop.quiet-maple-555.workers.dev">
 <meta name="drop" content="https://hello-drop.quiet-maple-555.workers.dev">
-<title>Camera test</title>
-<h1>Camera test</h1>
+<title>Phone to TV</title>
+<h1>Phone to TV</h1>
 <p><button id="go">Start camera</button> <button id="flip" disabled>Switch camera</button> <button id="end" disabled>Stop</button></p>
 <p id="out">Sends live picture and sound to your laptop until it finishes or you tap Stop. Nothing is saved.</p>
 <video id="me" width="300" muted playsinline autoplay></video>
@@ -16,9 +16,12 @@ const say = text => { document.getElementById("out").textContent = text; };
 const bytes = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
 const text = b => btoa(String.fromCharCode(...new Uint8Array(b)));
 
-// The link ends in #room.secret.fingerprint. Browsers don't send that part to the website.
-const [room, secret, fingerprint] = location.hash.slice(1).split(".");
-history.replaceState(null, "", location.pathname); // take it out of the address bar
+// The link ends in #room.secret.id. Browsers don't send that part to the website.
+// In a link that works once, id is the fingerprint of the laptop's key for that session. In a saved link, it is
+// the laptop's lasting public key, which signs every answer.
+const [room, secret, id] = location.hash.slice(1).split("."), saved = id?.length === 87;
+if (!saved) history.replaceState(null, "", location.pathname); // take it out of the address bar; a saved link stays so it can be saved
+onhashchange = () => location.reload(); // another link was opened in this tab
 
 // Scramble a message with the link's secret, so the message drop can't read or change it.
 const key = () => crypto.subtle.importKey("raw", bytes(secret), "AES-GCM", false, ["encrypt", "decrypt"]);
@@ -37,11 +40,18 @@ const through = async (stream, data) => new Uint8Array(await new Response(new Bl
 const shrink = async msg => text(await through(new CompressionStream("deflate"), msg));
 const grow = async msg => new TextDecoder().decode(await through(new DecompressionStream("deflate"), bytes(msg)));
 
-// True only if every key fingerprint in the answer is the one in the link.
+// Saved link: the answer is "signature.details", signed together with this phone's own note, so an old one can't be reused.
+const checkSigned = async (answer, note) => {
+  const [signature, details] = answer.split("."), type = { name: "ECDSA", namedCurve: "P-256", hash: "SHA-256" };
+  const laptop = await crypto.subtle.importKey("raw", bytes(id), type, false, ["verify"]);
+  return await crypto.subtle.verify(type, laptop, bytes(signature), new TextEncoder().encode(note + "." + details)) && details;
+};
+
+// Link that works once: true only if every key fingerprint in the answer is the one in the link.
 const isMyLaptop = sdp => {
   const found = [...sdp.matchAll(/^a=fingerprint:(\S+) (\S+)/gm)];
   return found.length > 0 && found.every(([, type, value]) =>
-    type.toLowerCase() === "sha-256" && value.replace(/:/g, "").toLowerCase() === fingerprint);
+    type.toLowerCase() === "sha-256" && value.replace(/:/g, "").toLowerCase() === id);
 };
 
 // Message drop: holds one scrambled note from the phone and one from the laptop. Tries three times.
@@ -55,13 +65,14 @@ const ask = async (method, note, body) => {
 };
 
 async function start() {
-  let step, over = false, camera, call, timer, videoSender, facing = "user"; // "user" is the screen-facing camera
+  let step, over = false, camera, call, timer, awake, videoSender, facing = "user"; // "user" is the screen-facing camera
   const now = (n, what) => { if (!over) { step = `step ${n} of 5, ${what}`; say(`Step ${n} of 5: ${what}...`); } };
   const cameraOff = () => camera?.getTracks().forEach(track => track.stop());
   const stop = msg => {
     if (over) return;
-    over = true; clearTimeout(timer); cameraOff(); call?.close();
+    over = true; clearTimeout(timer); cameraOff(); call?.close(); awake?.then(lock => lock?.release());
     document.getElementById("end").disabled = document.getElementById("flip").disabled = true;
+    document.getElementById("go").disabled = !saved; // a saved link can go again
     say(`${msg} Camera and mic are off.`);
   };
   const limit = (seconds, msg) => { clearTimeout(timer); timer = setTimeout(() => stop(msg()), seconds * 1000); };
@@ -109,7 +120,7 @@ async function start() {
       line.setCodecPreferences([...codecs.filter(h264), ...codecs.filter(c => !h264(c))]);
     }
     document.getElementById("flip").disabled = false;
-    navigator.wakeLock?.request("screen").catch(() => {}); // keep the screen on while live
+    awake = navigator.wakeLock?.request("screen").catch(() => {}); // keep the screen on while live
     const line = call.createDataChannel("camera");
     line.onmessage = ({ data }) => { // short notes from the laptop: how long to go on, what to show, when to end
       const { seconds, say: words = "", end } = JSON.parse(data), short = String(words).slice(0, 200);
@@ -132,8 +143,9 @@ async function start() {
     if (over) return;
 
     now(3, "leaving a note for the laptop");
-    const left = await ask("POST", "offer", JSON.stringify(await lock("offer", await shrink(call.localDescription.sdp))));
-    if (left.status === 404) return stop("The laptop isn't listening, or this link was already used.");
+    const note = JSON.stringify(await lock("offer", await shrink(call.localDescription.sdp)));
+    const left = await ask("POST", "offer", note);
+    if (left.status === 404) return stop(saved ? "The laptop is off, asleep or busy, or this link was cancelled." : "The laptop isn't listening, or this link was already used.");
     if (left.status !== 204) return stop(`The message drop refused the note (${left.status}).`);
 
     now(4, "waiting for the laptop's answer");
@@ -141,9 +153,13 @@ async function start() {
     while (!over && (reply = await ask("GET", "answer")).status === 204) await wait(1000);
     if (over) return;
     if (reply.status !== 200) return stop(`The laptop stopped before answering (${reply.status}).`);
-    let sdp;
-    try { sdp = await grow(await unlock("answer", JSON.parse(await reply.text()))); } catch { return stop("The answer failed its check."); }
-    if (!isMyLaptop(sdp)) return stop("That isn't your laptop.");
+    let sdp, mine;
+    try {
+      const answer = await unlock("answer", JSON.parse(await reply.text()));
+      mine = saved ? await checkSigned(answer, note) : answer;
+      if (mine) sdp = await grow(mine);
+    } catch { return stop("The answer failed its check."); }
+    if (!mine || (!saved && !isMyLaptop(sdp))) return stop("That isn't your laptop.");
     if (over) return;
     await call.setRemoteDescription({ type: "answer", sdp });
   } catch (e) {
@@ -153,7 +169,7 @@ async function start() {
 
 document.getElementById("go").onclick = event => {
   event.target.disabled = true;
-  if (!fingerprint) return say("Open this page from your link.");
+  if (!id) return say("Open this page from your link.");
   start();
 };
 </script>
